@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Route Distance</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    :root {
+      --bg: #ffffff;
+      --fg: #1a1a1a;
+      --muted: #666;
+      --line: #d9d9d9;
+      --accent: #2563eb;
+      --btn: #f4f4f5;
+      --err: #b91c1c;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1b1d21;
+        --fg: #eeeeee;
+        --muted: #9aa0a6;
+        --line: #33373d;
+        --accent: #60a5fa;
+        --btn: #272a30;
+        --err: #f87171;
+      }
+    }
+
+    html,
+    body {
+      height: 100%;
+      margin: 0;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+    }
+
+    header {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .seg button {
+      border: 0;
+      border-radius: 0;
+      border-right: 1px solid var(--line);
+    }
+
+    .seg button:last-child {
+      border-right: 0;
+    }
+
+    button {
+      font: inherit;
+      color: var(--fg);
+      background: var(--btn);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 6px 12px;
+      cursor: pointer;
+    }
+
+    button:hover {
+      filter: brightness(0.96);
+    }
+
+    button.on {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    .stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 16px;
+      align-items: baseline;
+      margin-top: 8px;
+    }
+
+    .big {
+      font-size: 22px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    #msg.err {
+      color: var(--err);
+    }
+
+    #map {
+      flex: 1;
+      min-height: 0;
+    }
+
+    .pin-wrap {
+      background: none;
+      border: 0;
+    }
+
+    .pin {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      text-align: center;
+      font: 600 12px/24px system-ui, sans-serif;
+      border: 2px solid #fff;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
+      box-sizing: border-box;
+      line-height: 20px;
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <div class="row">
+      <div class="seg" id="modes" role="group" aria-label="Travel mode">
+        <button data-mode="car" class="on">Car</button>
+        <button data-mode="bike" disabled>Bike</button>
+        <button data-mode="foot" disabled>Walk</button>
+        <button data-mode="line">Straight</button>
+      </div>
+      <div class="seg" id="units" role="group" aria-label="Units">
+        <button data-u="km" class="on">km</button>
+        <button data-u="mi">mi</button>
+      </div>
+      <button id="undo" disabled>Undo</button>
+      <button id="clear" disabled>Clear</button>
+      <button id="gpx" disabled>GPX</button>
+      <div class="stats">
+        <span id="dist" class="big">0.00 km</span>
+        <span id="dur" class="muted"></span>
+        <span id="pts" class="muted">0 points</span>
+        <span id="msg" class="muted">Click the map to add points. Drag a pin to move it, right-click a pin to remove it.</span>
+      </div>
+    </div>
+  </header>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    (function () {
+      // Routing endpoints are proxied by nginx on the same origin: /osrm/<name>/...
+      var MODES = {
+        car: { base: '/osrm/car', profile: 'driving', color: '#2563eb' },
+        bike: { base: '/osrm/bike', profile: 'cycling', color: '#16a34a' },
+        foot: { base: '/osrm/foot', profile: 'walking', color: '#d97706' },
+        line: { base: null, profile: null, color: '#7c3aed' }
+      };
+
+      var state = { mode: 'car', units: 'km', points: [], route: null };
+      var markers = [];
+      var inflight = null;
+
+      var map = L.map('map', { doubleClickZoom: false }).setView([52.2, 5.5], 8);
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+      }).addTo(map);
+
+      var line = L.polyline([], { weight: 5, opacity: 0.85, color: MODES.car.color }).addTo(map);
+
+      var $ = function (id) { return document.getElementById(id); };
+
+      // ---------- formatting ----------
+      function fmtDist(m) {
+        if (state.units === 'mi') return (m / 1609.344).toFixed(2) + ' mi';
+        return (m / 1000).toFixed(2) + ' km';
+      }
+      function fmtDur(s) {
+        var h = Math.floor(s / 3600);
+        var m = Math.round((s % 3600) / 60);
+        if (m === 60) { h += 1; m = 0; }
+        return h > 0 ? h + ' h ' + m + ' min' : m + ' min';
+      }
+
+      // ---------- UI state ----------
+      function setMessage(text, isErr) {
+        var el = $('msg');
+        el.textContent = text || '';
+        el.className = isErr ? 'err' : 'muted';
+      }
+
+      function render() {
+        var r = state.route;
+        $('dist').textContent = fmtDist(r ? r.dist : 0);
+        $('dur').textContent = r && r.dur != null ? fmtDur(r.dur) : '';
+        var n = state.points.length;
+        $('pts').textContent = n + (n === 1 ? ' point' : ' points');
+        $('undo').disabled = n === 0;
+        $('clear').disabled = n === 0;
+        $('gpx').disabled = !r;
+        line.setLatLngs(r ? r.coords : []);
+        line.setStyle({ color: MODES[state.mode].color });
+      }
+
+      function renderMarkers() {
+        markers.forEach(function (m) { map.removeLayer(m); });
+        markers = state.points.map(function (p, i) {
+          var icon = L.divIcon({
+            className: 'pin-wrap',
+            html: '<div class="pin">' + (i + 1) + '</div>',
+            iconSize: [24, 24],
+            iconAnchor: [12, 12]
+          });
+          var m = L.marker(p, { icon: icon, draggable: true }).addTo(map);
+          m.on('dragend', function () {
+            state.points[i] = m.getLatLng();
+            update();
+          });
+          m.on('contextmenu', function () {
+            state.points.splice(i, 1);
+            renderMarkers();
+            update();
+          });
+          return m;
+        });
+      }
+
+      // ---------- routing ----------
+      function straightRoute(pts) {
+        var d = 0;
+        for (var i = 1; i < pts.length; i++) d += map.distance(pts[i - 1], pts[i]);
+        return { dist: d, dur: null, coords: pts.map(function (p) { return [p.lat, p.lng]; }) };
+      }
+
+      async function update() {
+        if (inflight) inflight.abort();
+        inflight = null;
+        var pts = state.points;
+
+        if (pts.length < 2) {
+          state.route = null;
+          render();
+          setMessage(pts.length === 0
+            ? 'Click the map to add points. Drag a pin to move it, right-click a pin to remove it.'
+            : 'Add a second point.');
+          return;
+        }
+
+        if (state.mode === 'line') {
+          state.route = straightRoute(pts);
+          render();
+          setMessage('Straight-line distance between points.');
+          return;
+        }
+
+        var cfg = MODES[state.mode];
+        var coords = pts.map(function (p) { return p.lng.toFixed(6) + ',' + p.lat.toFixed(6); }).join(';');
+        var url = cfg.base + '/route/v1/' + cfg.profile + '/' + coords +
+          '?overview=full&geometries=geojson&steps=false';
+
+        var ctrl = new AbortController();
+        inflight = ctrl;
+        setMessage('Routing…');
+
+        try {
+          var res = await fetch(url, { signal: ctrl.signal });
+          var data;
+          try { data = await res.json(); }
+          catch (e) { throw new Error('Routing service unreachable (HTTP ' + res.status + ').'); }
+
+          if (data.code !== 'Ok' || !data.routes || !data.routes.length) {
+            var reason = data.code === 'NoRoute' || data.code === 'NoSegment'
+              ? 'No route found. Are all points inside the loaded map region and reachable for this mode?'
+              : (data.message || data.code || 'Routing failed.');
+            throw new Error(reason);
+          }
+
+          var rt = data.routes[0];
+          state.route = {
+            dist: rt.distance,
+            dur: rt.duration,
+            coords: rt.geometry.coordinates.map(function (c) { return [c[1], c[0]]; })
+          };
+          render();
+          setMessage('');
+        } catch (e) {
+          if (e.name === 'AbortError') return;
+          state.route = null;
+          render();
+          setMessage(e.message, true);
+        } finally {
+          if (inflight === ctrl) inflight = null;
+        }
+      }
+
+      // ---------- GPX ----------
+      function exportGpx() {
+        var r = state.route;
+        if (!r) return;
+        var wpts = state.points.map(function (p, i) {
+          return '<wpt lat="' + p.lat + '" lon="' + p.lng + '"><name>Point ' + (i + 1) + '</name></wpt>';
+        }).join('');
+        var trkpts = r.coords.map(function (c) {
+          return '<trkpt lat="' + c[0] + '" lon="' + c[1] + '"/>';
+        }).join('');
+        var xml = '<?xml version="1.0" encoding="UTF-8"?>' +
+          '<gpx version="1.1" creator="route-distance" xmlns="http://www.topografix.com/GPX/1/1">' +
+          wpts + '<trk><name>Route</name><trkseg>' + trkpts + '</trkseg></trk></gpx>';
+        var blob = new Blob([xml], { type: 'application/gpx+xml' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'route.gpx';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+      }
+
+      // ---------- actions ----------
+      function undo() {
+        if (!state.points.length) return;
+        state.points.pop();
+        renderMarkers();
+        update();
+      }
+      function clearAll() {
+        state.points = [];
+        renderMarkers();
+        update();
+      }
+
+      map.on('click', function (e) {
+        state.points.push(e.latlng);
+        renderMarkers();
+        update();
+      });
+
+      $('modes').addEventListener('click', function (e) {
+        var b = e.target.closest('button[data-mode]');
+        if (!b) return;
+        state.mode = b.dataset.mode;
+        Array.prototype.forEach.call($('modes').children, function (x) {
+          x.classList.toggle('on', x === b);
+        });
+        update();
+      });
+
+      $('units').addEventListener('click', function (e) {
+        var b = e.target.closest('button[data-u]');
+        if (!b) return;
+        state.units = b.dataset.u;
+        Array.prototype.forEach.call($('units').children, function (x) {
+          x.classList.toggle('on', x === b);
+        });
+        render();
+      });
+
+      $('undo').addEventListener('click', undo);
+      $('clear').addEventListener('click', clearAll);
+      $('gpx').addEventListener('click', exportGpx);
+
+      document.addEventListener('keydown', function (e) {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+          e.preventDefault();
+          undo();
+        }
+      });
+
+      render();
+    })();
+  </script>
+</body>
+
+</html>

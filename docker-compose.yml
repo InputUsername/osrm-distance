@@ -1,0 +1,35 @@
+x-osrm: &osrm
+  image: ${OSRM_IMAGE:-osrm/osrm-backend:v5.25.0}
+  restart: unless-stopped
+  command: osrm-routed --algorithm mld /data/region.osrm
+  expose:
+    - "5000"
+
+services:
+  osrm-car:
+    <<: *osrm
+    volumes:
+      - ./data/${REGION?}/car:/data:ro
+
+  # osrm-bicycle:
+  #   <<: *osrm
+  #   volumes:
+  #     - ./data/${REGION?}/bicycle:/data:ro
+
+  # osrm-foot:
+  #   <<: *osrm
+  #   volumes:
+  #     - ./data/${REGION?}/foot:/data:ro
+
+  web:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - ./web:/usr/share/nginx/html:ro
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - osrm-car
+      # - osrm-bike
+      # - osrm-foot
